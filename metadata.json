@@ -1,0 +1,8 @@
+{
+  "name": "AudioBook Reader",
+  "description": "Lector y reproductor de audiolibros con OCR inteligente para PDFs escaneados, libros antiguos y fotos con Lens Reader.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
