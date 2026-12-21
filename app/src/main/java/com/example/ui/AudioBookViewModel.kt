@@ -11,11 +11,15 @@ import com.example.data.model.BookParagraphEntity
 import com.example.data.model.ExtractionSource
 import com.example.data.pdf.HistoricalOrthographyNormalizer
 import com.example.data.pdf.HybridPdfEngine
+import com.example.data.pdf.DetectedLanguage
+import com.example.data.pdf.OcrCandidate
 import com.example.data.pdf.OcrEngineStatus
 import com.example.data.pdf.OcrLanguage
+import com.example.data.pdf.OcrPageMetadata
 import com.example.data.pdf.OcrProcessor
 import com.example.data.pdf.PreprocessingMode
 import com.example.data.pdf.TextQualityAnalyzer
+import com.example.data.pdf.TextReconstructor
 import com.example.data.repository.BookRepository
 import com.example.tts.TextToSpeechManager
 import android.content.Context
@@ -30,6 +34,11 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 enum class BookFilter {
     ALL, FAVORITES, OCR_SCANNED, FINISHED
@@ -37,6 +46,10 @@ enum class BookFilter {
 
 enum class BookSort {
     RECENT, TITLE, AUTHOR, PROGRESS
+}
+
+enum class TextDisplayMode {
+    ORIGINAL, LECTURA_MODERNA
 }
 
 class AudioBookViewModel(application: Application) : AndroidViewModel(application) {
@@ -205,8 +218,22 @@ class AudioBookViewModel(application: Application) : AndroidViewModel(applicatio
     private val _ocrEngineStatus = MutableStateFlow<OcrEngineStatus?>(null)
     val ocrEngineStatus: StateFlow<OcrEngineStatus?> = _ocrEngineStatus.asStateFlow()
 
+    private val ocrMetadataPrefs by lazy {
+        getApplication<Application>().getSharedPreferences("ocr_v2_metadata", Context.MODE_PRIVATE)
+    }
+
+    private val _ocrPageMetadataMap = MutableStateFlow<Map<Pair<Long, Int>, OcrPageMetadata>>(emptyMap())
+    val ocrPageMetadataMap: StateFlow<Map<Pair<Long, Int>, OcrPageMetadata>> = _ocrPageMetadataMap.asStateFlow()
+
+    private val _selectedTextMode = MutableStateFlow(TextDisplayMode.ORIGINAL)
+    val selectedTextMode: StateFlow<TextDisplayMode> = _selectedTextMode.asStateFlow()
+
+    private val _autosaveStatusText = MutableStateFlow<String?>(null)
+    val autosaveStatusText: StateFlow<String?> = _autosaveStatusText.asStateFlow()
+
     init {
         viewModelScope.launch {
+            loadOcrMetadata()
             repository.ensureInitialSampleBooks()
             repository.ensureBundledBooksPresent(application)
             _ocrEngineStatus.value = OcrProcessor.checkEngineStatus(application)
@@ -214,6 +241,204 @@ class AudioBookViewModel(application: Application) : AndroidViewModel(applicatio
 
         ttsManager.onParagraphCompleted = {
             advanceToNextParagraph()
+        }
+    }
+
+    fun setTextDisplayMode(mode: TextDisplayMode) {
+        _selectedTextMode.value = mode
+        _autosaveStatusText.value = when (mode) {
+            TextDisplayMode.ORIGINAL -> "Mostrando texto original (fiel al OCR)"
+            TextDisplayMode.LECTURA_MODERNA -> "Modo Lectura Moderna activo (original preservado)"
+        }
+    }
+
+    fun selectCandidateForPage(pageNumber: Int, candidateId: String) {
+        val book = _currentBook.value ?: return
+        val key = book.id to pageNumber
+        val meta = _ocrPageMetadataMap.value[key] ?: return
+        val candidate = meta.candidates.firstOrNull { it.id == candidateId } ?: return
+
+        viewModelScope.launch {
+            try {
+                val allCurrent = _currentParagraphs.value
+                val pageParas = allCurrent.filter { it.pageNumber == pageNumber }
+                val baseIdx = pageParas.minOfOrNull { it.paragraphIndex }
+                    ?: if (book.isBundled) pageNumber * 1000 else 0
+                val chapterTitle = pageParas.firstOrNull()?.chapterTitle ?: "Página $pageNumber"
+
+                val reconstructed = TextReconstructor.reconstructStructured(
+                    rawText = candidate.fullText,
+                    preserveOriginalGlyphs = true
+                )
+                val bodyTexts = if (reconstructed.bodyParagraphs.isNotEmpty()) {
+                    reconstructed.bodyParagraphs
+                } else {
+                    listOf(candidate.fullText.trim()).filter { it.isNotEmpty() }
+                }
+
+                val isLowConf = candidate.qualityScore < 0.70f || candidate.doubtfulCount >= 3
+                val updatedPageParas = bodyTexts.mapIndexed { offset, text ->
+                    BookParagraphEntity(
+                        bookId = book.id,
+                        paragraphIndex = baseIdx + offset,
+                        pageNumber = pageNumber,
+                        chapterTitle = chapterTitle,
+                        text = text,
+                        originalText = text,
+                        extractionMethod = "OCR_V2_${candidate.mode.name}",
+                        qualityScore = candidate.qualityScore,
+                        isLowConfidence = isLowConf,
+                        isUserEdited = false
+                    )
+                }
+
+                repository.saveParagraphsForPage(book.id, pageNumber, updatedPageParas)
+                _currentParagraphs.value = repository.getParagraphsForBookSync(book.id)
+
+                val updatedMeta = meta.copy(
+                    preprocessingUsed = candidate.mode,
+                    qualityScore = candidate.qualityScore,
+                    legitimateWordRatio = candidate.legitimateWordRatio,
+                    doubtfulCount = candidate.doubtfulCount,
+                    selectedCandidateId = candidate.id,
+                    needsManualReview = isLowConf
+                )
+                _ocrPageMetadataMap.value = _ocrPageMetadataMap.value + (key to updatedMeta)
+                persistOcrMetadata()
+
+                val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                _autosaveStatusText.value = "Candidato aplicado (${candidate.mode.displayName}) · $ts"
+            } catch (_: Exception) {
+                _autosaveStatusText.value = "No se pudo aplicar el candidato OCR"
+            }
+        }
+    }
+
+    private fun loadOcrMetadata() {
+        try {
+            val raw = ocrMetadataPrefs.getString("page_metadata_json", null) ?: return
+            val root = JSONObject(raw)
+            val loaded = mutableMapOf<Pair<Long, Int>, OcrPageMetadata>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val compositeKey = keys.next()
+                val parts = compositeKey.split(":")
+                if (parts.size != 2) continue
+                val bookId = parts[0].toLongOrNull() ?: continue
+                val pageNumber = parts[1].toIntOrNull() ?: continue
+                val obj = root.optJSONObject(compositeKey) ?: continue
+
+                val modeName = obj.optString("preprocessingUsed", PreprocessingMode.AUTO_HISTORICAL.name)
+                val mode = PreprocessingMode.entries.firstOrNull { it.name == modeName }
+                    ?: PreprocessingMode.AUTO_HISTORICAL
+                val langName = obj.optString("detectedLanguage", DetectedLanguage.UNKNOWN.name)
+                val detectedLang = DetectedLanguage.entries.firstOrNull { it.name == langName }
+                    ?: DetectedLanguage.UNKNOWN
+
+                val footnotesList = mutableListOf<String>()
+                val fnArr = obj.optJSONArray("footnotes")
+                if (fnArr != null) {
+                    for (i in 0 until fnArr.length()) {
+                        fnArr.optString(i).takeIf { it.isNotBlank() }?.let { footnotesList.add(it) }
+                    }
+                }
+
+                val candidatesList = mutableListOf<OcrCandidate>()
+                val candArr = obj.optJSONArray("candidates")
+                if (candArr != null) {
+                    for (i in 0 until candArr.length()) {
+                        val cObj = candArr.optJSONObject(i) ?: continue
+                        val cModeName = cObj.optString("mode", PreprocessingMode.STANDARD.name)
+                        val cMode = PreprocessingMode.entries.firstOrNull { it.name == cModeName }
+                            ?: PreprocessingMode.STANDARD
+                        candidatesList.add(
+                            OcrCandidate(
+                                id = cObj.optString("id"),
+                                mode = cMode,
+                                fullText = cObj.optString("fullText"),
+                                modernText = cObj.optString("modernText"),
+                                qualityScore = cObj.optDouble("qualityScore", 0.0).toFloat(),
+                                legitimateWordRatio = cObj.optDouble("legitimateWordRatio", 0.0).toFloat(),
+                                doubtfulCount = cObj.optInt("doubtfulCount", 0),
+                                blockCount = cObj.optInt("blockCount", 0),
+                                rankScore = cObj.optDouble("rankScore", 0.0).toFloat(),
+                                summary = cObj.optString("summary")
+                            )
+                        )
+                    }
+                }
+
+                val selectedCandId = if (obj.has("selectedCandidateId") && !obj.isNull("selectedCandidateId")) {
+                    obj.optString("selectedCandidateId").takeIf { it.isNotBlank() }
+                } else null
+
+                loaded[bookId to pageNumber] = OcrPageMetadata(
+                    pageNumber = obj.optInt("pageNumber", pageNumber),
+                    preprocessingUsed = mode,
+                    detectedLanguage = detectedLang,
+                    qualityScore = obj.optDouble("qualityScore", 0.0).toFloat(),
+                    legitimateWordRatio = obj.optDouble("legitimateWordRatio", 0.0).toFloat(),
+                    doubtfulCount = obj.optInt("doubtfulCount", 0),
+                    doubtfulTokensSummary = obj.optString("doubtfulTokensSummary"),
+                    typographySummary = obj.optString("typographySummary"),
+                    selectedModelId = obj.optString("selectedModelId", OcrProcessor.MLKIT_LATIN_MODEL_ID),
+                    selectedCandidateId = selectedCandId,
+                    candidates = candidatesList,
+                    footnotes = footnotesList,
+                    needsManualReview = obj.optBoolean("needsManualReview", false),
+                    detectedAngle = obj.optDouble("detectedAngle", 0.0).toFloat(),
+                    isMultiColumn = obj.optBoolean("isMultiColumn", false)
+                )
+            }
+            _ocrPageMetadataMap.value = loaded
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun persistOcrMetadata() {
+        try {
+            val root = JSONObject()
+            for ((key, meta) in _ocrPageMetadataMap.value) {
+                val obj = JSONObject()
+                obj.put("pageNumber", meta.pageNumber)
+                obj.put("preprocessingUsed", meta.preprocessingUsed.name)
+                obj.put("detectedLanguage", meta.detectedLanguage.name)
+                obj.put("qualityScore", meta.qualityScore.toDouble())
+                obj.put("legitimateWordRatio", meta.legitimateWordRatio.toDouble())
+                obj.put("doubtfulCount", meta.doubtfulCount)
+                obj.put("doubtfulTokensSummary", meta.doubtfulTokensSummary)
+                obj.put("typographySummary", meta.typographySummary)
+                obj.put("selectedModelId", meta.selectedModelId)
+                obj.put("selectedCandidateId", meta.selectedCandidateId ?: JSONObject.NULL)
+                obj.put("needsManualReview", meta.needsManualReview)
+                obj.put("detectedAngle", meta.detectedAngle.toDouble())
+                obj.put("isMultiColumn", meta.isMultiColumn)
+
+                val fnArr = JSONArray()
+                meta.footnotes.forEach { fnArr.put(it) }
+                obj.put("footnotes", fnArr)
+
+                val candArr = JSONArray()
+                meta.candidates.forEach { c ->
+                    val cObj = JSONObject()
+                    cObj.put("id", c.id)
+                    cObj.put("mode", c.mode.name)
+                    cObj.put("fullText", c.fullText)
+                    cObj.put("modernText", c.modernText)
+                    cObj.put("qualityScore", c.qualityScore.toDouble())
+                    cObj.put("legitimateWordRatio", c.legitimateWordRatio.toDouble())
+                    cObj.put("doubtfulCount", c.doubtfulCount)
+                    cObj.put("blockCount", c.blockCount)
+                    cObj.put("rankScore", c.rankScore.toDouble())
+                    cObj.put("summary", c.summary)
+                    candArr.put(cObj)
+                }
+                obj.put("candidates", candArr)
+
+                root.put("${key.first}:${key.second}", obj)
+            }
+            ocrMetadataPrefs.edit().putString("page_metadata_json", root.toString()).apply()
+        } catch (_: Exception) {
         }
     }
 
@@ -508,17 +733,14 @@ class AudioBookViewModel(application: Application) : AndroidViewModel(applicatio
                 } else p
             }
             _currentParagraphs.value = updated
+            val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+            _autosaveStatusText.value = "Guardado automáticamente · $ts"
         }
     }
 
     fun normalizeBookForNarration() {
-        val current = _currentParagraphs.value
-        if (current.isEmpty()) return
-        val updated = current.map { para ->
-            val modern = HistoricalOrthographyNormalizer.normalizeForNarration(para.text, _selectedOcrLanguage.value)
-            para.copy(text = modern, isUserEdited = true)
-        }
-        _currentParagraphs.value = updated
+        _selectedTextMode.value = TextDisplayMode.LECTURA_MODERNA
+        _autosaveStatusText.value = "Modo Lectura Moderna activo (original preservado)"
     }
 
     fun setOcrLanguage(language: OcrLanguage) {
@@ -543,10 +765,18 @@ class AudioBookViewModel(application: Application) : AndroidViewModel(applicatio
                     book = book,
                     pageNumber = pageNumber,
                     language = language,
-                    forcedPreprocessing = mode
+                    forcedPreprocessing = mode,
+                    onOcrMetadata = { meta ->
+                        val key = book.id to pageNumber
+                        _ocrPageMetadataMap.value = _ocrPageMetadataMap.value + (key to meta)
+                        persistOcrMetadata()
+                    }
                 )
                 _currentParagraphs.value = updatedParas
+                val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                _autosaveStatusText.value = "OCR actualizado (pág. $pageNumber) · $ts"
             } catch (_: Exception) {
+                _autosaveStatusText.value = "Error al reprocesar OCR en pág. $pageNumber"
             } finally {
                 _isReprocessingPage.value = false
             }
@@ -699,7 +929,12 @@ class AudioBookViewModel(application: Application) : AndroidViewModel(applicatio
         val paras = _currentParagraphs.value
         val idx = _currentParagraphIndex.value
         if (idx in paras.indices) {
-            val textToSpeak = paras[idx].text
+            val rawText = paras[idx].text
+            val textToSpeak = if (_selectedTextMode.value == TextDisplayMode.LECTURA_MODERNA) {
+                HistoricalOrthographyNormalizer.normalizeForNarration(rawText, _selectedOcrLanguage.value)
+            } else {
+                rawText
+            }
             ttsManager.speak(textToSpeak)
             updateProgressInDb(idx)
         }

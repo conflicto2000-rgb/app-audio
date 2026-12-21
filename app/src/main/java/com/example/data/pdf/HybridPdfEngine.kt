@@ -11,7 +11,9 @@ import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import java.io.File
 import java.io.FileOutputStream
 
@@ -74,7 +76,9 @@ object HybridPdfEngine {
         var currentGlobalParagraphIndex = 0
 
         try {
+            var currentChapter = "Capítulo 1"
             for (pageIndex in 0 until totalPages) {
+                coroutineContext.ensureActive()
                 val pageNumber = pageIndex + 1
                 onProgress(pageNumber, totalPages, "Analizando página $pageNumber de $totalPages...")
 
@@ -110,11 +114,16 @@ object HybridPdfEngine {
                     Triple(ocrResult.paragraphs, ExtractionSource.OCR, qScore)
                 } else {
                     digitalPageCount++
-                    val reconstructed = TextReconstructor.reconstruct(digitalText, null, pageNumber)
+                    val reconstructed = TextReconstructor.reconstructStructured(
+                        rawText = digitalText,
+                        previousPageTrailingHyphen = null,
+                        pageNumber = pageNumber,
+                        preserveOriginalGlyphs = true
+                    ).bodyParagraphs
                     Triple(reconstructed, ExtractionSource.DIGITAL, digitalQuality.score)
                 }
 
-                var currentChapter = "Capítulo $pageNumber"
+
                 for (pText in pageParagraphs) {
                     if (TextReconstructor.isChapterHeading(pText)) {
                         currentChapter = pText
@@ -185,8 +194,18 @@ object HybridPdfEngine {
         }
 
         try {
-            val safePageNumber = pageNumber.coerceIn(1, pdfRenderer.pageCount.coerceAtLeast(1))
-            val pageIndex = (safePageNumber - 1).coerceIn(0, (pdfRenderer.pageCount - 1).coerceAtLeast(0))
+            coroutineContext.ensureActive()
+            if (pdfRenderer.pageCount <= 0) {
+                return@withContext SinglePageExtractionResult(
+                    pageNumber = pageNumber,
+                    paragraphs = emptyList(),
+                    method = ExtractionSource.OCR,
+                    qualityScore = 0f,
+                    isLowConfidence = true
+                )
+            }
+            val safePageNumber = pageNumber.coerceIn(1, pdfRenderer.pageCount)
+            val pageIndex = (safePageNumber - 1).coerceIn(0, pdfRenderer.pageCount - 1)
 
             var digitalText = ""
             if (pdDocument != null) {
@@ -214,7 +233,12 @@ object HybridPdfEngine {
                 val lowConf = qScore < 0.65f || ocrResult.paragraphs.isEmpty()
                 SinglePageTemp(ocrResult.paragraphs, ExtractionSource.OCR, qScore, lowConf)
             } else {
-                val reconstructed = TextReconstructor.reconstruct(digitalText, null, safePageNumber)
+                val reconstructed = TextReconstructor.reconstructStructured(
+                    rawText = digitalText,
+                    previousPageTrailingHyphen = null,
+                    pageNumber = safePageNumber,
+                    preserveOriginalGlyphs = true
+                ).bodyParagraphs
                 SinglePageTemp(reconstructed, ExtractionSource.DIGITAL, digitalQuality.score, digitalQuality.score < 0.65f)
             }
 
@@ -264,7 +288,8 @@ object HybridPdfEngine {
         bookId: Long,
         language: OcrLanguage = OcrLanguage.SPANISH,
         forcedPreprocessing: PreprocessingMode? = null,
-        paragraphIndexBase: Int = 0
+        paragraphIndexBase: Int = 0,
+        onOcrMetadata: ((OcrPageMetadata) -> Unit)? = null
     ): List<BookParagraphEntity> = withContext(Dispatchers.IO) {
         val file = File(pdfFilePath)
         if (!file.exists()) {
@@ -274,6 +299,10 @@ object HybridPdfEngine {
         val fileDescriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
         val pdfRenderer = PdfRenderer(fileDescriptor)
         try {
+            coroutineContext.ensureActive()
+            if (pdfRenderer.pageCount <= 0) {
+                return@withContext emptyList()
+            }
             val pageIndex = (pageNumber - 1).coerceIn(0, pdfRenderer.pageCount - 1)
             val page = pdfRenderer.openPage(pageIndex)
             val ocrResult = try {
@@ -281,6 +310,7 @@ object HybridPdfEngine {
             } finally {
                 page.close()
             }
+            onOcrMetadata?.invoke(ocrResult.toMetadata(pageNumber))
 
             var currentChapter = "Página $pageNumber"
             ocrResult.paragraphs.mapIndexed { idx, pText ->

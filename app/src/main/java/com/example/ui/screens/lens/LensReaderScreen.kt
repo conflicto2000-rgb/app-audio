@@ -213,11 +213,11 @@ fun LensReaderScreen(
                 }
 
                 val result = withContext(Dispatchers.Default) {
-                    OcrProcessor.recognizeBitmapAdaptive(
-                        bitmap = bitmap,
-                        pageNumber = 1,
+                    OcrProcessor().recognizeBitmapAdaptive(
+                        rawBitmap = bitmap,
                         language = selectedLanguage,
-                        forcedPreprocessing = selectedMode
+                        forcedPreprocessing = selectedMode,
+                        pageNumber = 1
                     )
                 }
                 ocrResult = result

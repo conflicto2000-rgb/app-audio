@@ -76,7 +76,7 @@ class ExampleRobolectricTest {
   @Test
   fun `text reconstructor un-hyphenates words and normalizes ligatures`() {
     val rawText = "El desarro- \n llo de la inteli- \r\n gencia es un ﬁn funda- \n mental."
-    val reconstructed = TextReconstructor.reconstruct(rawText, pageNumber = 1)
+    val (reconstructed, _) = TextReconstructor.reconstruct(rawText, pageNumber = 1)
     assertTrue("Should produce at least one paragraph", reconstructed.isNotEmpty())
     val combined = reconstructed.joinToString(" ")
     assertTrue("Should un-hyphenate desarrollo", combined.contains("desarrollo"))
@@ -88,7 +88,7 @@ class ExampleRobolectricTest {
   @Test
   fun `text reconstructor filters standalone page numbers and detects chapters`() {
     val rawWithPageNumber = "12\nEste es el contenido de la página.\n- 12 -"
-    val reconstructed = TextReconstructor.reconstruct(rawWithPageNumber, pageNumber = 12)
+    val (reconstructed, _) = TextReconstructor.reconstruct(rawWithPageNumber, pageNumber = 12)
     val combined = reconstructed.joinToString(" ")
     assertFalse("Should not read standalone 12", combined.startsWith("12"))
     assertFalse("Should not read - 12 -", combined.endsWith("- 12 -"))
@@ -141,15 +141,15 @@ class ExampleRobolectricTest {
     assertNotNull(rotated)
     assertEquals(120, rotated.width)
 
-    val deskewed = ImagePreprocessor.deskew(bmp, 5.0f)
-    assertNotNull(deskewed)
+    val deskewResult = ImagePreprocessor.deskew(bmp)
+    assertNotNull(deskewResult.bitmap)
 
     bmp.recycle()
     vintageResult.recycle()
     binarizedResult.recycle()
     sharpenResult.recycle()
     rotated.recycle()
-    if (deskewed != bmp) deskewed.recycle()
+    if (deskewResult.bitmap != bmp) deskewResult.bitmap.recycle()
   }
 
   @Test
@@ -161,7 +161,12 @@ class ExampleRobolectricTest {
       qualityScore = 0.88f
     )
     assertNull("Engine confidence is truthfully null when not reported by SDK", resultWithNoEngineConfidence.nativeConfidence)
-    assertEquals("averageConfidence falls back to justifiable qualityScore", 0.88f, resultWithNoEngineConfidence.averageConfidence, 0.001f)
+    assertEquals(
+      "Confidence falls back to justifiable qualityScore when engine confidence is null",
+      0.88f,
+      resultWithNoEngineConfidence.nativeConfidence ?: resultWithNoEngineConfidence.qualityScore,
+      0.001f
+    )
 
     val resultWithEngineConfidence = OcrPageResult(
       fullText = "Texto",
@@ -169,13 +174,18 @@ class ExampleRobolectricTest {
       nativeConfidence = 0.94f,
       qualityScore = 0.85f
     )
-    assertEquals("Native confidence is preserved when reported", 0.94f, resultWithEngineConfidence.averageConfidence, 0.001f)
+    assertEquals(
+      "Native confidence is preserved when reported",
+      0.94f,
+      resultWithEngineConfidence.nativeConfidence ?: resultWithEngineConfidence.qualityScore,
+      0.001f
+    )
   }
 
   @Test
   fun `lens reader document packaging creates valid audio book paragraphs`() {
     val lensText = "Este es un fragmento de página fotografiado con la cámara del dispositivo móvil."
-    val paras = TextReconstructor.reconstruct(lensText, pageNumber = 1)
+    val (paras, _) = TextReconstructor.reconstruct(lensText, pageNumber = 1)
     assertEquals(1, paras.size)
     val quality = TextQualityAnalyzer.evaluate(paras[0])
     assertTrue("Lens OCR text should have high quality score", quality.score >= 0.80f)

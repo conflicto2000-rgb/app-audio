@@ -141,6 +141,9 @@ fun MainApp(
     val selectedOcrLanguage by viewModel.selectedOcrLanguage.collectAsStateWithLifecycle()
     val selectedPreprocessingMode by viewModel.selectedPreprocessingMode.collectAsStateWithLifecycle()
     val ocrEngineStatus by viewModel.ocrEngineStatus.collectAsStateWithLifecycle()
+    val ocrPageMetadataMap by viewModel.ocrPageMetadataMap.collectAsStateWithLifecycle()
+    val selectedTextMode by viewModel.selectedTextMode.collectAsStateWithLifecycle()
+    val autosaveStatusText by viewModel.autosaveStatusText.collectAsStateWithLifecycle()
 
     // Music states
     val musicFilteredSongs by musicViewModel.filteredSongs.collectAsStateWithLifecycle()
@@ -816,6 +819,15 @@ fun MainApp(
                                 },
                                 onRerunOcrForPage = { pageNum, lang, mode ->
                                     viewModel.reprocessPageWithOcr(pageNum, lang, mode)
+                                },
+                                pageMetadataMap = ocrPageMetadataMap
+                                    .filterKeys { it.first == book.id }
+                                    .mapKeys { it.key.second },
+                                selectedTextMode = selectedTextMode,
+                                autosaveStatusText = autosaveStatusText,
+                                onTextDisplayModeChange = { viewModel.setTextDisplayMode(it) },
+                                onSelectCandidate = { pageNum, candId ->
+                                    viewModel.selectCandidateForPage(pageNum, candId)
                                 }
                             )
                         } ?: run {

@@ -244,7 +244,8 @@ class BookRepository(
         book: Book,
         pageNumber: Int,
         language: com.example.data.pdf.OcrLanguage = com.example.data.pdf.OcrLanguage.SPANISH,
-        forcedPreprocessing: com.example.data.pdf.PreprocessingMode? = null
+        forcedPreprocessing: com.example.data.pdf.PreprocessingMode? = null,
+        onOcrMetadata: ((com.example.data.pdf.OcrPageMetadata) -> Unit)? = null
     ): List<BookParagraphEntity> {
         val indexBase = if (book.isBundled) pageNumber * 1000 else 0
         val newParas = HybridPdfEngine.reprocessSinglePageWithOcr(
@@ -254,7 +255,8 @@ class BookRepository(
             bookId = book.id,
             language = language,
             forcedPreprocessing = forcedPreprocessing,
-            paragraphIndexBase = indexBase
+            paragraphIndexBase = indexBase,
+            onOcrMetadata = onOcrMetadata
         )
 
         if (newParas.isNotEmpty()) {
